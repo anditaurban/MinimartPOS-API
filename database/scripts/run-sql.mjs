@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import mysql from 'mysql2/promise';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '../..');
@@ -25,47 +25,46 @@ function loadEnv() {
 }
 
 const fileEnv = loadEnv();
+const DATABASE_URL = process.env.DATABASE_URL || fileEnv.DATABASE_URL || '';
 const DB_HOST = process.env.DB_HOST || fileEnv.DB_HOST || '127.0.0.1';
-const DB_PORT = process.env.DB_PORT || fileEnv.DB_PORT || '3306';
+const DB_PORT = Number(process.env.DB_PORT || fileEnv.DB_PORT || 3306);
 const DB_USER = process.env.DB_USER || fileEnv.DB_USER || 'root';
 const DB_PASSWORD = process.env.DB_PASSWORD ?? fileEnv.DB_PASSWORD ?? '';
 const DB_NAME = process.env.DB_NAME || fileEnv.DB_NAME || 'minimart_pos';
 
-function resolveMysqlBin() {
-  if (process.env.MYSQL_BIN) return process.env.MYSQL_BIN;
-  const xamppMysql = 'C:\\xampp\\mysql\\bin\\mysql.exe';
-  if (process.platform === 'win32' && fs.existsSync(xamppMysql)) {
-    return xamppMysql;
+async function getConnection(withDatabase = true) {
+  if (DATABASE_URL) {
+    const url = new URL(DATABASE_URL);
+    return mysql.createConnection({
+      host: url.hostname,
+      port: Number(url.port || 3306),
+      user: decodeURIComponent(url.username),
+      password: decodeURIComponent(url.password),
+      database: withDatabase ? url.pathname.replace(/^\//, '') : undefined,
+      multipleStatements: true,
+      allowPublicKeyRetrieval: true,
+    });
   }
-  return 'mysql';
-}
 
-function runMysql(sql, dbName = null) {
-  const bin = resolveMysqlBin();
-  const args = [
-    `-h${DB_HOST}`,
-    `-P${DB_PORT}`,
-    `-u${DB_USER}`,
-    '--default-character-set=utf8mb4',
-  ];
-  if (DB_PASSWORD) args.push(`-p${DB_PASSWORD}`);
-  if (dbName) args.push(dbName);
-
-  const res = spawnSync(bin, args, {
-    input: sql,
-    encoding: 'utf8',
-    stdio: ['pipe', 'pipe', 'pipe'],
+  return mysql.createConnection({
+    host: DB_HOST,
+    port: DB_PORT,
+    user: DB_USER,
+    password: DB_PASSWORD,
+    database: withDatabase ? DB_NAME : undefined,
+    multipleStatements: true,
   });
-  if (res.error) throw res.error;
-  if (res.status !== 0) {
-    throw new Error(`mysql exited with code ${res.status}:\n${res.stderr || res.stdout}`);
-  }
-  return res.stdout;
 }
 
-function runSqlFile(filePath, dbName) {
+async function runSqlFile(filePath, withDatabase = true) {
   const sql = fs.readFileSync(filePath, 'utf8');
-  return runMysql(sql, dbName);
+  const conn = await getConnection(withDatabase);
+  try {
+    const [results] = await conn.query(sql);
+    return results;
+  } finally {
+    await conn.end();
+  }
 }
 
 const action = process.argv[2];
@@ -75,24 +74,40 @@ const verifyFile = path.join(rootDir, 'database/scripts/verify_integrity.sql');
 
 try {
   if (action === 'migrate') {
-    runMysql(
-      `CREATE DATABASE IF NOT EXISTS \`${DB_NAME}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;`
-    );
-    runSqlFile(migrationFile, DB_NAME);
+    const conn = await getConnection(false);
+    try {
+      await conn.query(
+        `CREATE DATABASE IF NOT EXISTS \`${DB_NAME}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;`,
+      );
+    } finally {
+      await conn.end();
+    }
+    await runSqlFile(migrationFile, true);
     console.log(`[OK] Migrated schema into database '${DB_NAME}'.`);
   } else if (action === 'seed') {
-    runSqlFile(seedFile, DB_NAME);
+    await runSqlFile(seedFile, true);
     console.log(`[OK] Seeded dummy data into database '${DB_NAME}'.`);
   } else if (action === 'reset') {
-    runMysql(
-      `DROP DATABASE IF EXISTS \`${DB_NAME}\`; CREATE DATABASE \`${DB_NAME}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;`
-    );
-    runSqlFile(migrationFile, DB_NAME);
-    runSqlFile(seedFile, DB_NAME);
+    const conn = await getConnection(false);
+    try {
+      await conn.query(
+        `DROP DATABASE IF EXISTS \`${DB_NAME}\`; CREATE DATABASE \`${DB_NAME}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;`,
+      );
+    } finally {
+      await conn.end();
+    }
+    await runSqlFile(migrationFile, true);
+    await runSqlFile(seedFile, true);
     console.log(`[OK] Reset, migrated, and seeded database '${DB_NAME}'.`);
   } else if (action === 'verify') {
-    const out = runSqlFile(verifyFile, DB_NAME);
-    console.log(out);
+    const results = await runSqlFile(verifyFile, true);
+    if (Array.isArray(results)) {
+      for (const rs of results) {
+        if (Array.isArray(rs) && rs.length > 0) {
+          console.table(rs);
+        }
+      }
+    }
     console.log(`[OK] Integrity verification passed on '${DB_NAME}'.`);
   } else {
     console.error('Usage: node database/scripts/run-sql.mjs <migrate|seed|reset|verify>');

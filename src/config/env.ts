@@ -1,9 +1,14 @@
 import 'dotenv/config';
 
+const defaultCorsOrigins = 'http://localhost:3000,https://mimart-pos.vercel.app';
+
 export const env = {
   port: Number(process.env.PORT || 4000),
   nodeEnv: process.env.NODE_ENV || 'development',
-  corsOrigin: process.env.CORS_ORIGIN || 'http://localhost:3000',
+  corsOrigins: (process.env.CORS_ORIGIN || defaultCorsOrigins)
+    .split(',')
+    .map((o) => o.trim().replace(/\/+$/, ''))
+    .filter(Boolean),
   jwtSecret: process.env.JWT_SECRET || 'dev-insecure-secret-change-me',
   jwtExpiresIn: process.env.JWT_EXPIRES_IN || '12h',
   databaseUrl: process.env.DATABASE_URL || process.env.MYSQL_URL || '',
